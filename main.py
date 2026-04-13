@@ -5,13 +5,13 @@ import src.models.logistic_regression as md
 
 
 DATASET_NAMES = [
-    # "banknote",
+    "banknote",
     # "diabetes",
     # "rice",
     # "gamma",
     # "climate",
     # "parkinsons",
-    "breast_cancer",
+    # "breast_cancer",
     # "ionosphere",
     # "spambase",
     # "iris",
