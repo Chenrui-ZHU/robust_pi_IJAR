@@ -46,6 +46,11 @@ class ModelTrainer:
         X_test_scaled = scaler.transform(X_test)
         return X_train_scaled, X_test_scaled, scaler
 
+    def load_cv_data(self, dataset_name):
+        X, y, _ = self.load_data(dataset_name)
+        scaler = MinMaxScaler()
+        return scaler.fit_transform(X), y, scaler
+
     def train_model(self, X, y):
         model = LogisticRegression(
             penalty=self.penalty,
@@ -78,20 +83,22 @@ class RobustnessEvaluator:
         n, Q = X_subset.shape
         return [[(0, 1)] * Q for _ in range(n)]
 
-    def compute_bounds_conditional(self, X_subset, model, y_pred):
+    def compute_bounds_conditional(self, X_train, y_train, y_pred):
         """
-        Return per-instance, class-conditional bounds.
-        For instance i, use min/max over instances sharing the same predicted label.
-        Output: list of length n_instances, each containing Q (lb, ub) pairs.
+        Estimate class ranges from training features and true training labels.
         """
-        bounds = []
-        for i in range(X_subset.shape[0]):
-            label_i = model.predict(X_subset[i].reshape(1, -1))[0]
-            subset_i = X_subset[y_pred == label_i]
-            min_bounds = np.min(subset_i, axis=0)
-            max_bounds = np.max(subset_i, axis=0)
-            bounds.append(list(zip(min_bounds, max_bounds)))
-        return bounds
+        X_train = np.asarray(X_train)
+        y_train = np.asarray(y_train).ravel()
+        y_pred = np.asarray(y_pred).ravel()
+        if X_train.ndim != 2 or len(X_train) != len(y_train) or not len(y_train):
+            raise ValueError('Expected nonempty training features and matching labels.')
+        class_bounds = {}
+        for label in np.unique(y_pred):
+            subset = X_train[y_train == label]
+            if len(subset) == 0:
+                raise ValueError(f'No training rows for predicted class {label!r}.')
+            class_bounds[label] = list(zip(subset.min(axis=0), subset.max(axis=0)))
+        return [list(class_bounds[label]) for label in y_pred]
 
     def compute_PIs_per_instance(self, X_test, w, bounds, n_jobs=1, verbose=0):
         """
@@ -513,14 +520,13 @@ class RobustnessAnalysis:
         results_wrong   = {'epsilon': [], 'rpi': [], 'lpi': [], 'upi': []}
 
         # === 2. Load data ===
-        X, y, _ = self.trainer.load_data(dataset_name)
+        X, y, _ = self.trainer.load_cv_data(dataset_name)
 
         # === 3. Cross-validation loop ===
         for train_idx, test_idx in self.trainer.split_data(X, y, n_splits):
-            X_train_raw = self.trainer.select_rows(X, train_idx)
-            X_test_raw = self.trainer.select_rows(X, test_idx)
+            X_train = self.trainer.select_rows(X, train_idx)
+            X_test = self.trainer.select_rows(X, test_idx)
             y_train, y_test = y.iloc[train_idx], y.iloc[test_idx]
-            X_train, X_test, _ = self.trainer.scale_train_test(X_train_raw, X_test_raw)
             X_train1, X_train2, y_train1, y_train2 = self.trainer.inner_split(X_train, y_train, test_size=0.5)
 
             # Train two models: base and full
@@ -581,7 +587,9 @@ class RobustnessAnalysis:
 
             # === 4. Compute bounds ===
             if b_type == 'cond':
-                bounds = self.evaluator.compute_bounds_conditional(X_test, base_model, y_pred_base)
+                # Use the base model's training data; keep this domain fixed
+                # when evaluating perturbations or the retrained model.
+                bounds = self.evaluator.compute_bounds_conditional(X_train1, y_train1, y_pred_base)
             else:
                 bounds = self.evaluator.compute_bounds_scalar(X_test)
 
@@ -644,22 +652,21 @@ class RobustnessAnalysis:
         '''
         Analyze maximal robustness vs length of PIs over n_splits cross-validation.
         '''
-        X, y, _ = self.trainer.load_data(dataset_name)
+        X, y, _ = self.trainer.load_cv_data(dataset_name)
 
         # Initialize dictionaries to collect robustness values across folds
         pi_dict = {}
 
         for train_idx, test_idx in self.trainer.split_data(X, y, n_splits):
-            X_train_raw = self.trainer.select_rows(X, train_idx)
-            X_test_raw = self.trainer.select_rows(X, test_idx)
+            X_train = self.trainer.select_rows(X, train_idx)
+            X_test = self.trainer.select_rows(X, test_idx)
             y_train, y_test = y.iloc[train_idx], y.iloc[test_idx]
-            X_train, X_test, _ = self.trainer.scale_train_test(X_train_raw, X_test_raw)
 
             model = self.trainer.train_model(X_train, y_train)
             w = self.trainer.get_weights(model)
             pred = model.predict(X_test)
             if b_type == 'cond':
-                bounds = self.evaluator.compute_bounds_conditional(X_test, model, pred)
+                bounds = self.evaluator.compute_bounds_conditional(X_train, y_train, pred)
             else:
                 bounds = self.evaluator.compute_bounds_scalar(X_test)
             pis_all = self.evaluator.compute_PIs_per_instance(X_test, w, bounds)
@@ -738,20 +745,19 @@ class RobustnessAnalysis:
         '''
         Compute average number and length of PIs per sample over n_splits cross-validation.
         '''
-        X, y, _ = self.trainer.load_data(dataset_name)
+        X, y, _ = self.trainer.load_cv_data(dataset_name)
         nb_pis = []
         len_pis = []
         for train_idx, test_idx in self.trainer.split_data(X, y, n_splits):
-            X_train_raw = self.trainer.select_rows(X, train_idx)
-            X_test_raw = self.trainer.select_rows(X, test_idx)
+            X_train = self.trainer.select_rows(X, train_idx)
+            X_test = self.trainer.select_rows(X, test_idx)
             y_train, y_test = y.iloc[train_idx], y.iloc[test_idx]
-            X_train, X_test, _ = self.trainer.scale_train_test(X_train_raw, X_test_raw)
 
             model = self.trainer.train_model(X_train, y_train)
             w = self.trainer.get_weights(model)
             pred = model.predict(X_test)
             if b_type == 'cond':
-                bounds = self.evaluator.compute_bounds_conditional(X_test, model, pred)
+                bounds = self.evaluator.compute_bounds_conditional(X_train, y_train, pred)
             else:
                 bounds = self.evaluator.compute_bounds_scalar(X_test)
             pis_all = self.evaluator.compute_PIs_per_instance(X_test, w, bounds)
@@ -869,7 +875,7 @@ class RobustnessAnalysis:
 
     def sample_analysis(self, dataset_name, sample_id=0):
         X, y, _ = self.trainer.load_data(dataset_name)
-        valid_mask = (X[:, 1] != 0) & (X[:, 2] != 0) & (X[:, 5] != 0)
+        valid_mask = (X.iloc[:, [1, 2, 5]] != 0).all(axis=1)
         X = X[valid_mask]
         y = y[valid_mask]
         print(X.shape[0])
@@ -888,11 +894,11 @@ class RobustnessAnalysis:
         # Compute bounds
         bounds = self.evaluator.compute_bounds_scalar(X_test)
         # bounds = self.evaluator.compute_bounds(X_test)
-        bounds_cond = self.evaluator.compute_bounds_conditional(X_test, model1, y_pred)
+        bounds_cond = self.evaluator.compute_bounds_conditional(X_train, y_train, y_pred)
 
         # Compute PIs for the sample
-        pis = self.evaluator.compute_PIs(x_sample, w1, bounds)
-        cpis = self.evaluator.compute_cPIs(x_sample, w1, bounds_cond)
+        pis = self.evaluator.compute_PIs(x_sample, w1, bounds[sample_id])
+        cpis = self.evaluator.compute_cPIs(x_sample, w1, [bounds_cond[sample_id]])
 
         # Convert bounds to original scale
         # bounds_sample = np.array(bounds).T  # Shape: (2, n_features)
@@ -926,11 +932,11 @@ class RobustnessAnalysis:
 
         #         # Compute bounds
         #         bounds = self.evaluator.compute_scalar_bounds(X_test)
-        #         bounds_cond = self.evaluator.compute_bounds_conditional(X_test, model1, y_pred)
+        #         bounds_cond = self.evaluator.compute_bounds_conditional(X_train, y_train, y_pred)
 
         #         # Compute PIs for the sample
-        #         pis = self.evaluator.compute_PIs(x_sample, w1, bounds)
-        #         cpis = self.evaluator.compute_cPIs(x_sample, w1, bounds_cond)
+        #         pis = self.evaluator.compute_PIs(x_sample, w1, bounds[i])
+        #         cpis = self.evaluator.compute_cPIs(x_sample, w1, [bounds_cond[i]])
         #         print("=== Sample Analysis ===")
         #         print(f"y_pred: {y_pred[i]}")
         #         print(f"y_true: {y_test.iloc[i]}")
